@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 
+# Prevent Git Bash/MSYS from rewriting Azure resource IDs passed to native commands.
+export MSYS_NO_PATHCONV=1
+
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROJECT_ENV_FILE="${PROJECT_ROOT}/.env"
 

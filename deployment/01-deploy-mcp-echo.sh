@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Prevent Git Bash/MSYS from rewriting Azure resource IDs passed to native commands.
+export MSYS_NO_PATHCONV=1
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=deployment/env.sh
 source "${SCRIPT_DIR}/env.sh"
-load_project_env RESOURCE_GROUP LOCATION STORAGE_ACCOUNT_NAME FUNCTION_APP_NAME TENANT_ID \
+load_project_env RESOURCE_GROUP LOCATION CONTAINER_APP_NAME TENANT_ID \
   BACKEND_API_CLIENT_ID BACKEND_API_AUDIENCE GATEWAY_NAME MCP_SERVER_NAME SUBSCRIPTION_ID \
-  FUNCTION_RUNTIME_VERSION MCP_SOURCE_NAMESPACE ALLOW_EXISTING_FUNCTION_APP_OVERWRITE
+  MCP_SOURCE_NAMESPACE
 
 usage() {
   cat <<'EOF'
-Deploy mcps/echo as an Entra-protected MCP Function App and register it with
-Azure AI Gateway.
+Deploy mcps/echo-aca as an Entra-protected Azure Container App and register it
+with Azure AI Gateway.
 
 Required environment:
   RESOURCE_GROUP
   LOCATION
-  STORAGE_ACCOUNT_NAME
-  FUNCTION_APP_NAME
+  CONTAINER_APP_NAME
   TENANT_ID
   BACKEND_API_CLIENT_ID
   BACKEND_API_AUDIENCE
@@ -26,21 +28,18 @@ Required environment:
 
 Optional:
   SUBSCRIPTION_ID
-  FUNCTION_RUNTIME_VERSION       (default: 3.13)
   MCP_SOURCE_NAMESPACE           (default: echo)
-  ALLOW_EXISTING_FUNCTION_APP_OVERWRITE=true
 
 Configuration is loaded from the project-root .env file (copy .env.example
 to .env first). Explicitly exported variables take precedence.
-Prerequisites: Azure CLI, jq, Azure Functions Core Tools 4, the Azure AI
-Gateway CLI extension, an existing backend API app registration with its
-delegated scope configured, and the resources created by 00-deploy-aigw.sh.
-The deployment operator also needs the OBO guide's secrets-retrieval
-permission for the MCP server and Microsoft Graph Application.Read.All consent
-for portal directory validation.
-This script creates Azure resources when run. Publishing to an existing
-Function App replaces its deployed function content; the explicit overwrite
-flag is required for that case.
+Prerequisites: Azure CLI with the Container Apps extension, jq, an active az
+login, the Azure AI Gateway CLI extension, an existing backend API app
+registration with its delegated scope configured, and the resources created
+by 00-deploy-aigw.sh. The deployment operator also needs the OBO guide's
+secrets-retrieval permission for the MCP server and Microsoft Graph
+Application.Read.All consent for portal directory validation.
+This script creates or updates Azure resources when run. Updating an existing
+Container App deploys a new revision.
 EOF
 }
 
@@ -49,7 +48,7 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   exit 0
 fi
 
-for name in RESOURCE_GROUP LOCATION STORAGE_ACCOUNT_NAME FUNCTION_APP_NAME TENANT_ID \
+for name in RESOURCE_GROUP LOCATION CONTAINER_APP_NAME TENANT_ID \
   BACKEND_API_CLIENT_ID BACKEND_API_AUDIENCE GATEWAY_NAME MCP_SERVER_NAME; do
   if [[ -z "${!name:-}" ]]; then
     usage >&2
@@ -58,15 +57,25 @@ for name in RESOURCE_GROUP LOCATION STORAGE_ACCOUNT_NAME FUNCTION_APP_NAME TENAN
   fi
 done
 
-for command in az jq func; do
+for command in az jq; do
   if ! command -v "$command" >/dev/null 2>&1; then
     printf 'Required command not found: %s\n' "$command" >&2
     exit 1
   fi
 done
 
-if [[ ! "$STORAGE_ACCOUNT_NAME" =~ ^[a-z0-9]{3,24}$ ||
-      ! "$FUNCTION_APP_NAME" =~ ^[A-Za-z0-9-]{2,60}$ ||
+if ! az extension show --name containerapp --output none >/dev/null 2>&1; then
+  printf 'Install the Azure Container Apps CLI extension before running this script.\n' >&2
+  exit 1
+fi
+
+if ! az extension show --name aigateway --output none >/dev/null 2>&1; then
+  printf 'Install the Azure AI Gateway CLI extension before running this script.\n' >&2
+  exit 1
+fi
+
+if [[ ! "$CONTAINER_APP_NAME" =~ ^[a-z][a-z0-9-]{0,30}[a-z0-9]$ ||
+      "$CONTAINER_APP_NAME" == *--* ||
       ! "$GATEWAY_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,62}$ ||
       ! "$MCP_SERVER_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,62}$ ]]; then
   printf 'One or more resource names contain unsupported characters or lengths.\n' >&2
@@ -89,108 +98,100 @@ if [[ "$cloud_name" != "AzureCloud" ]]; then
   exit 1
 fi
 
-if ! az extension show --name aigateway --output none >/dev/null 2>&1; then
-  printf 'Install the Azure AI Gateway CLI extension before running this script.\n' >&2
-  exit 1
-fi
-
 az group show --name "$RESOURCE_GROUP" --output none
 
-storage_list="$(az storage account list --resource-group "$RESOURCE_GROUP" --output json)"
-storage_id="$(jq -r --arg name "$STORAGE_ACCOUNT_NAME" \
-  '[.[] | select(.name == $name) | .id][0] // empty' <<<"$storage_list")"
-if [[ -z "$storage_id" ]]; then
-  az storage account create \
+container_app_list="$(az containerapp list --resource-group "$RESOURCE_GROUP" --output json)"
+existing_container_app_id="$(jq -r --arg name "$CONTAINER_APP_NAME" \
+  '[.[] | select(.name == $name) | .id][0] // empty' <<<"$container_app_list")"
+container_app_source="${PROJECT_ROOT}/mcps/echo-aca"
+if command -v cygpath >/dev/null 2>&1; then
+  container_app_source="$(cygpath -w "$container_app_source")"
+fi
+
+container_app_up_args=(
+  --resource-group "$RESOURCE_GROUP"
+  --name "$CONTAINER_APP_NAME"
+  --location "$LOCATION"
+  --source "$container_app_source"
+  --ingress internal
+  --target-port 8000
+)
+if [[ -n "$existing_container_app_id" ]]; then
+  existing_environment_id="$(az containerapp show \
     --resource-group "$RESOURCE_GROUP" \
-    --name "$STORAGE_ACCOUNT_NAME" \
-    --location "$LOCATION" \
-    --kind StorageV2 \
-    --sku Standard_LRS \
-    --https-only true \
-    --allow-blob-public-access false \
-    --output none
+    --name "$CONTAINER_APP_NAME" \
+    --query properties.managedEnvironmentId \
+    --output tsv)"
+  if [[ -z "$existing_environment_id" ]]; then
+    printf 'Could not determine the managed environment for Container App %s.\n' "$CONTAINER_APP_NAME" >&2
+    exit 1
+  fi
+  container_app_up_args+=(--environment "$existing_environment_id")
 fi
-storage_id="$(az storage account show \
+
+az containerapp up "${container_app_up_args[@]}" --output none
+
+auth_settings="$(az containerapp auth show \
   --resource-group "$RESOURCE_GROUP" \
-  --name "$STORAGE_ACCOUNT_NAME" \
-  --query id \
-  --output tsv)"
-persist_env_value STORAGE_ACCOUNT_RESOURCE_ID "$storage_id"
-
-function_app_list="$(az functionapp list --resource-group "$RESOURCE_GROUP" --output json)"
-existing_function_app_id="$(jq -r --arg name "$FUNCTION_APP_NAME" \
-  '[.[] | select(.name == $name) | .id][0] // empty' <<<"$function_app_list")"
-if [[ -n "$existing_function_app_id" &&
-      "${ALLOW_EXISTING_FUNCTION_APP_OVERWRITE:-false}" != "true" ]]; then
-  printf 'Function App already exists. Review it, then set ALLOW_EXISTING_FUNCTION_APP_OVERWRITE=true to publish into it.\n' >&2
-  exit 1
+  --name "$CONTAINER_APP_NAME" \
+  --output json)"
+mapfile -t allowed_audiences < <(jq -r \
+  '.identityProviders.azureActiveDirectory.validation.allowedAudiences[]? // empty' \
+  <<<"$auth_settings")
+audience_found=false
+for audience in "${allowed_audiences[@]}"; do
+  if [[ "$audience" == "$BACKEND_API_AUDIENCE" ]]; then
+    audience_found=true
+    break
+  fi
+done
+if [[ "$audience_found" != "true" ]]; then
+  allowed_audiences+=("$BACKEND_API_AUDIENCE")
 fi
 
-if [[ -z "$existing_function_app_id" ]]; then
-  az functionapp create \
-    --resource-group "$RESOURCE_GROUP" \
-    --name "$FUNCTION_APP_NAME" \
-    --storage-account "$STORAGE_ACCOUNT_NAME" \
-    --flexconsumption-location "$LOCATION" \
-    --runtime python \
-    --runtime-version "${FUNCTION_RUNTIME_VERSION:-3.13}" \
-    --functions-version 4 \
-    --os-type Linux \
-    --output none
-fi
-
-az functionapp config appsettings set \
+az containerapp auth microsoft update \
   --resource-group "$RESOURCE_GROUP" \
-  --name "$FUNCTION_APP_NAME" \
-  --settings 'AzureFunctionsJobHost__extensions__mcp__system__webhookAuthorizationLevel=Anonymous' \
+  --name "$CONTAINER_APP_NAME" \
+  --client-id "$BACKEND_API_CLIENT_ID" \
+  --tenant-id "$TENANT_ID" \
+  --issuer "https://login.microsoftonline.com/${TENANT_ID}/v2.0" \
+  --allowed-audiences "${allowed_audiences[@]}" \
+  --yes \
+  --output none
+az containerapp auth update \
+  --resource-group "$RESOURCE_GROUP" \
+  --name "$CONTAINER_APP_NAME" \
+  --enabled true \
+  --unauthenticated-client-action Return401 \
+  --require-https true \
+  --output none
+az containerapp ingress enable \
+  --resource-group "$RESOURCE_GROUP" \
+  --name "$CONTAINER_APP_NAME" \
+  --type external \
+  --target-port 8000 \
+  --transport http \
+  --allow-insecure false \
   --output none
 
-site_id="$(az functionapp show \
+container_app_details="$(az containerapp show \
   --resource-group "$RESOURCE_GROUP" \
-  --name "$FUNCTION_APP_NAME" \
-  --query id \
-  --output tsv)"
-persist_env_value FUNCTION_APP_RESOURCE_ID "$site_id"
-auth_url="https://management.azure.com${site_id}/config/authsettingsV2?api-version=2022-03-01"
-current_auth="$(az rest --method get --url "$auth_url" --output json)"
-auth_body="$(jq -cn \
-  --argjson current "$current_auth" \
-  --arg client_id "$BACKEND_API_CLIENT_ID" \
-  --arg issuer "https://login.microsoftonline.com/${TENANT_ID}/v2.0" \
-  --arg audience "$BACKEND_API_AUDIENCE" '
-  ($current.properties // {}) as $p
-  | ($p.identityProviders // {}) as $providers
-  | ($providers.azureActiveDirectory // {}) as $aad
-  | {
-      properties: ($p + {
-        platform: (($p.platform // {}) + {enabled: true}),
-        globalValidation: (($p.globalValidation // {}) + {
-          requireAuthentication: true,
-          unauthenticatedClientAction: "Return401"
-        }),
-        identityProviders: ($providers + {
-          azureActiveDirectory: ($aad + {
-            enabled: true,
-            registration: (($aad.registration // {}) + {
-              clientId: $client_id,
-              openIdIssuer: $issuer
-            }),
-            validation: (($aad.validation // {}) + {
-              allowedAudiences: ((($aad.validation.allowedAudiences // []) + [$audience]) | unique)
-            })
-          })
-        })
-      })
-    }')"
-az rest --method put --url "$auth_url" --body "$auth_body" --output none
-
-(
-  cd "${PROJECT_ROOT}/mcps/echo"
-  func azure functionapp publish "$FUNCTION_APP_NAME" --build remote
-)
+  --name "$CONTAINER_APP_NAME" \
+  --output json)"
+container_app_id="$(jq -r '.id // empty' <<<"$container_app_details")"
+container_app_environment_id="$(jq -r '.properties.managedEnvironmentId // empty' \
+  <<<"$container_app_details")"
+container_app_fqdn="$(jq -r '.properties.configuration.ingress.fqdn // empty' \
+  <<<"$container_app_details")"
+if [[ -z "$container_app_id" || -z "$container_app_environment_id" || -z "$container_app_fqdn" ]]; then
+  printf 'Could not determine the Container App resource ID, environment, or ingress FQDN.\n' >&2
+  exit 1
+fi
+persist_env_value CONTAINER_APP_RESOURCE_ID "$container_app_id"
+persist_env_value CONTAINER_APP_ENVIRONMENT_RESOURCE_ID "$container_app_environment_id"
 
 mcp_source_namespace="${MCP_SOURCE_NAMESPACE:-echo}"
-mcp_url="https://${FUNCTION_APP_NAME}.azurewebsites.net/runtime/webhooks/mcp"
+mcp_url="https://${container_app_fqdn}/mcp"
 persist_env_value MCP_ENDPOINT_URL "$mcp_url"
 mcp_servers="$(az aigateway mcp list \
   --resource-group "$RESOURCE_GROUP" \
@@ -210,12 +211,51 @@ if [[ -z "$existing_mcp_server" ]]; then
     --url "$mcp_url" \
     --output none
 else
-  printf 'Reusing MCP server registration %s; existing sources are not overwritten.\n' "$MCP_SERVER_NAME"
+  mcp_sources="$(az aigateway mcp source list \
+    --resource-group "$RESOURCE_GROUP" \
+    --gateway-name "$GATEWAY_NAME" \
+    --tool-server-name "$MCP_SERVER_NAME" \
+    --output json)"
+  if jq -e --arg namespace "$mcp_source_namespace" \
+    '.[] | select(.namespace == $namespace)' <<<"$mcp_sources" >/dev/null; then
+    updated_mcp_sources="$(jq \
+      --arg namespace "$mcp_source_namespace" \
+      --arg url "$mcp_url" '
+      map(
+        if .namespace == $namespace then
+          .kind = "mcp"
+          | .mcp = (((.mcp // {}) | del(.endpoint)) + {
+            url: $url,
+            transport: "streamableHttp"
+          })
+          | del(.openApi, .open_api)
+        else
+          .
+        end
+      )' <<<"$mcp_sources")"
+    az aigateway mcp update \
+      --resource-group "$RESOURCE_GROUP" \
+      --gateway-name "$GATEWAY_NAME" \
+      --name "$MCP_SERVER_NAME" \
+      --endpoints "$updated_mcp_sources" \
+      --output none
+    printf 'Updated MCP source %s on registration %s.\n' "$mcp_source_namespace" "$MCP_SERVER_NAME"
+  else
+    az aigateway mcp source add \
+      --resource-group "$RESOURCE_GROUP" \
+      --gateway-name "$GATEWAY_NAME" \
+      --tool-server-name "$MCP_SERVER_NAME" \
+      --namespace "$mcp_source_namespace" \
+      --kind mcp \
+      --url "$mcp_url" \
+      --transport streamableHttp \
+      --output none
+  fi
 fi
 
 cat <<EOF
 Echo MCP endpoint: ${mcp_url}
-Backend audience configured in Easy Auth: ${BACKEND_API_AUDIENCE}
+Backend audience configured in Container Apps Easy Auth: ${BACKEND_API_AUDIENCE}
 Generated resource IDs and the endpoint URL were saved to ${PROJECT_ENV_FILE}.
 
 Finish the documented OBO profile in the AI Gateway portal:
@@ -232,7 +272,7 @@ described in https://ai.gateway.azure.com/docs/toolservers/access-backends-with-
 Then run 02-configure-obo.sh for the supported identity-federation and
 backend-permission CLI steps.
 
-The current echo tool returns a fixed greeting. Easy Auth validates the
-backend token, but this sample does not enforce delegated scopes or authorize
-access to per-user data.
+The current echo tool returns the message supplied by the caller. Easy Auth
+validates the backend token, but this sample does not enforce delegated
+scopes or authorize access to per-user data.
 EOF
