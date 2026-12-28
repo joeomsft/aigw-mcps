@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deployment/env.sh
+source "${SCRIPT_DIR}/env.sh"
+load_project_env RESOURCE_GROUP LOCATION GATEWAY_NAME OBO_IDENTITY_NAME SUBSCRIPTION_ID
+
 usage() {
   cat <<'EOF'
 Create an Azure AI Gateway and attach the user-assigned identity used by OBO.
@@ -14,6 +19,8 @@ Required environment:
 Optional:
   SUBSCRIPTION_ID
 
+Configuration is loaded from the project-root .env file (copy .env.example
+to .env first). Explicitly exported variables take precedence.
 Prerequisites: Azure CLI, jq, an active az login, and the Azure AI Gateway CLI
 extension. This script creates Azure resources when run.
 EOF
@@ -109,7 +116,14 @@ identity_details="$(az identity show \
   --resource-group "$RESOURCE_GROUP" \
   --name "$OBO_IDENTITY_NAME" \
   --output json)"
+identity_client_id="$(jq -r '.clientId' <<<"$identity_details")"
+identity_principal_id="$(jq -r '.principalId' <<<"$identity_details")"
+persist_env_value GATEWAY_RESOURCE_ID "$gateway_id"
+persist_env_value OBO_IDENTITY_RESOURCE_ID "$identity_id"
+persist_env_value OBO_IDENTITY_CLIENT_ID "$identity_client_id"
+persist_env_value OBO_IDENTITY_PRINCIPAL_ID "$identity_principal_id"
 printf 'AI Gateway: %s\n' "$gateway_id"
-printf 'OBO identity client ID: %s\n' "$(jq -r '.clientId' <<<"$identity_details")"
-printf 'OBO identity principal/object ID: %s\n' "$(jq -r '.principalId' <<<"$identity_details")"
+printf 'OBO identity client ID: %s\n' "$identity_client_id"
+printf 'OBO identity principal/object ID: %s\n' "$identity_principal_id"
+printf 'Generated resource IDs were saved to %s.\n' "$PROJECT_ENV_FILE"
 printf 'Next: prepare the exchange app and backend delegated scope, then run 02-configure-obo.sh.\n'

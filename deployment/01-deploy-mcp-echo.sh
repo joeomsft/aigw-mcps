@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deployment/env.sh
+source "${SCRIPT_DIR}/env.sh"
+load_project_env RESOURCE_GROUP LOCATION STORAGE_ACCOUNT_NAME FUNCTION_APP_NAME TENANT_ID \
+  BACKEND_API_CLIENT_ID BACKEND_API_AUDIENCE GATEWAY_NAME MCP_SERVER_NAME SUBSCRIPTION_ID \
+  FUNCTION_RUNTIME_VERSION MCP_SOURCE_NAMESPACE ALLOW_EXISTING_FUNCTION_APP_OVERWRITE
+
 usage() {
   cat <<'EOF'
 Deploy mcps/echo as an Entra-protected MCP Function App and register it with
@@ -23,6 +30,8 @@ Optional:
   MCP_SOURCE_NAMESPACE           (default: echo)
   ALLOW_EXISTING_FUNCTION_APP_OVERWRITE=true
 
+Configuration is loaded from the project-root .env file (copy .env.example
+to .env first). Explicitly exported variables take precedence.
 Prerequisites: Azure CLI, jq, Azure Functions Core Tools 4, the Azure AI
 Gateway CLI extension, an existing backend API app registration with its
 delegated scope configured, and the resources created by 00-deploy-aigw.sh.
@@ -101,6 +110,12 @@ if [[ -z "$storage_id" ]]; then
     --allow-blob-public-access false \
     --output none
 fi
+storage_id="$(az storage account show \
+  --resource-group "$RESOURCE_GROUP" \
+  --name "$STORAGE_ACCOUNT_NAME" \
+  --query id \
+  --output tsv)"
+persist_env_value STORAGE_ACCOUNT_RESOURCE_ID "$storage_id"
 
 function_app_list="$(az functionapp list --resource-group "$RESOURCE_GROUP" --output json)"
 existing_function_app_id="$(jq -r --arg name "$FUNCTION_APP_NAME" \
@@ -135,6 +150,7 @@ site_id="$(az functionapp show \
   --name "$FUNCTION_APP_NAME" \
   --query id \
   --output tsv)"
+persist_env_value FUNCTION_APP_RESOURCE_ID "$site_id"
 auth_url="https://management.azure.com${site_id}/config/authsettingsV2?api-version=2022-03-01"
 current_auth="$(az rest --method get --url "$auth_url" --output json)"
 auth_body="$(jq -cn \
@@ -168,14 +184,14 @@ auth_body="$(jq -cn \
     }')"
 az rest --method put --url "$auth_url" --body "$auth_body" --output none
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 (
-  cd "${repo_root}/mcps/echo"
+  cd "${PROJECT_ROOT}/mcps/echo"
   func azure functionapp publish "$FUNCTION_APP_NAME" --build remote
 )
 
 mcp_source_namespace="${MCP_SOURCE_NAMESPACE:-echo}"
 mcp_url="https://${FUNCTION_APP_NAME}.azurewebsites.net/runtime/webhooks/mcp"
+persist_env_value MCP_ENDPOINT_URL "$mcp_url"
 mcp_servers="$(az aigateway mcp list \
   --resource-group "$RESOURCE_GROUP" \
   --gateway-name "$GATEWAY_NAME" \
@@ -200,6 +216,7 @@ fi
 cat <<EOF
 Echo MCP endpoint: ${mcp_url}
 Backend audience configured in Easy Auth: ${BACKEND_API_AUDIENCE}
+Generated resource IDs and the endpoint URL were saved to ${PROJECT_ENV_FILE}.
 
 Finish the documented OBO profile in the AI Gateway portal:
   MCP servers > ${MCP_SERVER_NAME} > Overview > backend row menu > Edit

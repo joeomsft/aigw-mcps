@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deployment/env.sh
+source "${SCRIPT_DIR}/env.sh"
+load_project_env RESOURCE_GROUP OBO_IDENTITY_NAME EXCHANGE_APP_CLIENT_ID \
+  BACKEND_API_CLIENT_ID BACKEND_SCOPE_NAME SUBSCRIPTION_ID FEDERATED_CREDENTIAL_NAME \
+  GRANT_BACKEND_ADMIN_CONSENT AI_GATEWAY_APPLICATION_ID
+
 usage() {
   cat <<'EOF'
 Prepare the exchange application's user-assigned-identity trust and delegated
@@ -19,6 +26,8 @@ Optional:
   GRANT_BACKEND_ADMIN_CONSENT=true
   AI_GATEWAY_APPLICATION_ID    (default: documented Azure AI Gateway app ID)
 
+Configuration is loaded from the project-root .env file (copy .env.example
+to .env first). Explicitly exported variables take precedence.
 Prerequisites: Azure CLI, jq, an active az login, and the Azure AI Gateway CLI
 extension. The exchange app must already expose FederationApp.Access and
 preauthorize the Azure AI Gateway application. The backend app must expose
@@ -90,11 +99,15 @@ identity="$(az identity show \
   --name "$OBO_IDENTITY_NAME" \
   --output json)"
 identity_id="$(jq -r '.id' <<<"$identity")"
+identity_client_id="$(jq -r '.clientId' <<<"$identity")"
 identity_principal_id="$(jq -r '.principalId' <<<"$identity")"
 if [[ -z "$identity_principal_id" || "$identity_principal_id" == "null" ]]; then
   printf 'The user-assigned identity has no principal ID yet; retry after provisioning completes.\n' >&2
   exit 1
 fi
+persist_env_value OBO_IDENTITY_RESOURCE_ID "$identity_id"
+persist_env_value OBO_IDENTITY_CLIENT_ID "$identity_client_id"
+persist_env_value OBO_IDENTITY_PRINCIPAL_ID "$identity_principal_id"
 
 exchange_app="$(az ad app show --id "$EXCHANGE_APP_CLIENT_ID" --output json)"
 exchange_scope_id="$(jq -r '
@@ -139,6 +152,7 @@ if [[ -z "$backend_scope_id" || -z "$backend_scope_uri" ]]; then
   printf 'Backend app must expose exactly one enabled delegated scope named %s and an Application ID URI.\n' "$BACKEND_SCOPE_NAME" >&2
   exit 1
 fi
+persist_env_value BACKEND_SCOPE_URI "$backend_scope_uri"
 
 required_access="$(jq -r \
   --arg resource_app "$BACKEND_API_CLIENT_ID" \
@@ -238,9 +252,10 @@ fi
 
 cat <<EOF
 Configured identity federation for exchange app ${EXCHANGE_APP_CLIENT_ID}.
-UAMI client ID: $(jq -r '.clientId' <<<"$identity")
+UAMI client ID: ${identity_client_id}
 UAMI principal/object ID: ${identity_principal_id}
 Requested backend scope: ${backend_scope_uri}
+Generated identity and scope values were saved to ${PROJECT_ENV_FILE}.
 
 The guide specifies the remaining MCP backend profile in the Azure AI Gateway
 portal; the installed CLI does not expose an OBO profile field:
