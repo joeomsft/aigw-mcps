@@ -3,6 +3,10 @@ set -euo pipefail
 
 # Prevent Git Bash/MSYS from rewriting Azure resource IDs passed to native commands.
 export MSYS_NO_PATHCONV=1
+# Azure Container Apps' source build streams ACR logs through Python/colorama.
+# Force UTF-8 for those logs because Windows terminals may otherwise use cp1252.
+export PYTHONUTF8=1
+export PYTHONIOENCODING=UTF-8
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=deployment/env.sh
@@ -33,7 +37,8 @@ Optional:
 Configuration is loaded from the project-root .env file (copy .env.example
 to .env first). Explicitly exported variables take precedence.
 Prerequisites: Azure CLI with the Container Apps extension, jq, an active az
-login, the Azure AI Gateway CLI extension, an existing backend API app
+login, permission to register resource providers and create container
+registries, the Azure AI Gateway CLI extension, an existing backend API app
 registration with its delegated scope configured, and the resources created
 by 00-deploy-aigw.sh. The deployment operator also needs the OBO guide's
 secrets-retrieval permission for the MCP server and Microsoft Graph
@@ -92,6 +97,17 @@ if [[ "$TENANT_ID" != "$active_tenant_id" ]]; then
   printf 'TENANT_ID must match the active Azure CLI tenant (%s).\n' "$active_tenant_id" >&2
   exit 1
 fi
+container_registry_provider_state="$(az provider show \
+  --namespace Microsoft.ContainerRegistry \
+  --query registrationState \
+  --output tsv)"
+if [[ "$container_registry_provider_state" != "Registered" ]]; then
+  printf 'Registering Microsoft.ContainerRegistry in subscription...\n'
+  az provider register \
+    --namespace Microsoft.ContainerRegistry \
+    --wait \
+    --output none
+fi
 cloud_name="$(az cloud show --query name --output tsv)"
 if [[ "$cloud_name" != "AzureCloud" ]]; then
   printf 'The documented OBO flow requires Azure commercial cloud; current cloud is %s.\n' "$cloud_name" >&2
@@ -108,11 +124,39 @@ if command -v cygpath >/dev/null 2>&1; then
   container_app_source="$(cygpath -w "$container_app_source")"
 fi
 
+registry_list="$(az acr list \
+  --resource-group "$RESOURCE_GROUP" \
+  --output json)"
+registry_name="$(jq -r '.[0].name // empty' <<<"$registry_list")"
+if [[ -z "$registry_name" ]]; then
+  registry_name="${CONTAINER_APP_NAME//-/}acr"
+  registry_name="${registry_name:0:50}"
+  az acr create \
+    --resource-group "$RESOURCE_GROUP" \
+    --name "$registry_name" \
+    --sku Basic \
+    --output none
+fi
+registry_server="$(az acr show \
+  --resource-group "$RESOURCE_GROUP" \
+  --name "$registry_name" \
+  --query loginServer \
+  --output tsv)"
+image_name="mcp-echo:latest"
+az acr build \
+  --registry "$registry_name" \
+  --image "$image_name" \
+  --file "${container_app_source}/Dockerfile" \
+  --no-logs \
+  "$container_app_source"
+
 container_app_up_args=(
   --resource-group "$RESOURCE_GROUP"
   --name "$CONTAINER_APP_NAME"
   --location "$LOCATION"
-  --source "$container_app_source"
+  --image "${registry_server}/${image_name}"
+  --registry-server "$registry_server"
+  --registry-identity system
   --ingress internal
   --target-port 8000
 )
@@ -129,33 +173,63 @@ if [[ -n "$existing_container_app_id" ]]; then
   container_app_up_args+=(--environment "$existing_environment_id")
 fi
 
-az containerapp up "${container_app_up_args[@]}" --output none
+az containerapp up "${container_app_up_args[@]}" >/dev/null
 
-auth_settings="$(az containerapp auth show \
+container_app_details="$(az containerapp show \
   --resource-group "$RESOURCE_GROUP" \
   --name "$CONTAINER_APP_NAME" \
   --output json)"
-mapfile -t allowed_audiences < <(jq -r \
-  '.identityProviders.azureActiveDirectory.validation.allowedAudiences[]? // empty' \
-  <<<"$auth_settings")
-audience_found=false
-for audience in "${allowed_audiences[@]}"; do
-  if [[ "$audience" == "$BACKEND_API_AUDIENCE" ]]; then
-    audience_found=true
-    break
-  fi
-done
-if [[ "$audience_found" != "true" ]]; then
-  allowed_audiences+=("$BACKEND_API_AUDIENCE")
+container_app_id="$(jq -r '.id // empty' <<<"$container_app_details")"
+if [[ -z "$container_app_id" ]]; then
+  printf 'Could not determine the Container App resource ID for probe configuration.\n' >&2
+  exit 1
 fi
+probe_patch="$(jq -c '
+  .properties.template.containers[0] |= del(.imageType)
+  | .properties.template.containers[0].probes = [
+    {
+      type: "Startup",
+      tcpSocket: { port: 8000 },
+      initialDelaySeconds: 5,
+      periodSeconds: 10,
+      timeoutSeconds: 5,
+      failureThreshold: 30,
+      successThreshold: 1
+    },
+    {
+      type: "Liveness",
+      tcpSocket: { port: 8000 },
+      initialDelaySeconds: 10,
+      periodSeconds: 30,
+      timeoutSeconds: 5,
+      failureThreshold: 3,
+      successThreshold: 1
+    },
+    {
+      type: "Readiness",
+      tcpSocket: { port: 8000 },
+      initialDelaySeconds: 5,
+      periodSeconds: 10,
+      timeoutSeconds: 5,
+      failureThreshold: 3,
+      successThreshold: 1
+    }
+  ]
+  | { properties: { template: { containers: .properties.template.containers } } }
+' <<<"$container_app_details")"
+az rest \
+  --method patch \
+  --url "${container_app_id}?api-version=2025-01-01" \
+  --headers "Content-Type=application/json" \
+  --body "$probe_patch" \
+  --output none
 
 az containerapp auth microsoft update \
   --resource-group "$RESOURCE_GROUP" \
   --name "$CONTAINER_APP_NAME" \
   --client-id "$BACKEND_API_CLIENT_ID" \
-  --tenant-id "$TENANT_ID" \
   --issuer "https://login.microsoftonline.com/${TENANT_ID}/v2.0" \
-  --allowed-audiences "${allowed_audiences[@]}" \
+  --allowed-audiences "$BACKEND_API_AUDIENCE" \
   --yes \
   --output none
 az containerapp auth update \
@@ -178,7 +252,6 @@ container_app_details="$(az containerapp show \
   --resource-group "$RESOURCE_GROUP" \
   --name "$CONTAINER_APP_NAME" \
   --output json)"
-container_app_id="$(jq -r '.id // empty' <<<"$container_app_details")"
 container_app_environment_id="$(jq -r '.properties.managedEnvironmentId // empty' \
   <<<"$container_app_details")"
 container_app_fqdn="$(jq -r '.properties.configuration.ingress.fqdn // empty' \
@@ -222,6 +295,8 @@ else
       --arg namespace "$mcp_source_namespace" \
       --arg url "$mcp_url" '
       map(
+        del(.id)
+        |
         if .namespace == $namespace then
           .kind = "mcp"
           | .mcp = (((.mcp // {}) | del(.endpoint)) + {
