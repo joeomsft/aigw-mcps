@@ -45,3 +45,15 @@ Lab 33 also uses v2 tokens with the backend's client ID as the audience. Yours a
 3. In **Test in catalog**, sign in with Microsoft Entra ID, connect and run a read-only tool.
 
 Reply "make the fix" and I'll do these in your browser, then check the new trace.
+
+
+Great, glad it's working, Joseph. That points to the empty **Allowed client applications** list as the cause of the 403, with `app-aigw-exchange` (`4fbb94e9-6355-41c7-929a-bad4a61c31a5`) as the caller Easy Auth was refusing. It also means you can leave your v1 token setup as it is. I'm going by your result here and haven't looked at the new trace.
+
+If you reuse this pattern or take it to a customer:
+
+- **Keep the client restriction on.** Listing only the exchange app means Easy Auth refuses tokens requested by any other app, so callers can't use their own app to go around the gateway.
+- **Add the exchange app for each new backend.** Any other Container App behind Easy Auth with this restriction needs its gateway exchange app listed too, or you'll get the same 403.
+- **Give other users access before they test.**  [1](coworker-citation://1)Each signed-in user needs runtime access to the MCP server on the gateway. [Lab 33](https://azure.github.io/aigateway/labs/33-copilot-obo-mcp/) uses the AI Gateway Tools User role for this, and says Owner and Contributor don't include it.
+- **Provision the gateway app in each new tenant.** Run the same `az ad sp create --id 18550318-e177-4205-a743-6816d6fcdc3f` if **Validate** says it's missing.
+
+The official guide doesn't mention the Easy Auth allowed-applications setting, so it may be worth passing that on to the AI Gateway docs team. I can draft that note, or turn this into a short setup checklist for customers.
